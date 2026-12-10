@@ -21,15 +21,9 @@ namespace StudentRegistry.Pages
     /// </summary>
     public partial class MainPage : Page
     {
-        private readonly string personFilePath;
-        private readonly string studentFilePath;
-
         public MainPage()
         {
             InitializeComponent();
-
-            personFilePath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Data", "persons.txt");
-            studentFilePath = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "Data", "students.txt");
         }
 
         private void Exit_Click(object sender, RoutedEventArgs e)

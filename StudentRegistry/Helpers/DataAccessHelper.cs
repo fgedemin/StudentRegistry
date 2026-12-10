@@ -4,465 +4,309 @@ using System;
 using System.Collections.Generic;
 using System.Data;
 using System.Data.SqlClient;
+using System.IO;
 using System.Linq;
 using System.Text;
 using System.Threading.Tasks;
 
+
+
+using Microsoft.Data.Sqlite;
+using Dapper;
 namespace StudentRegistry.Helpers;
 
 public class DataAccessHelper
 {
-    private static readonly StringBuilder errorBuilder = new();
-    private static readonly string serverName = "(local)";
-    private static readonly string connectionString = $@"Server={serverName}; Database=StudentMaintenance; 
-Integrated Security=SSPI";
+    private const int ForeignKeyConstraint = 787;
 
-    #region Person CRUD
+    private static readonly string DatabaseDirectory = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "StudentRegistry");
+    internal static string DatabasePath { get; } = Path.Combine(DatabaseDirectory, "data.db");
+
+    internal static void Initialize()
+    {
+        Directory.CreateDirectory(DatabaseDirectory);
+
+        using var conn = OpenConnection(SqliteOpenMode.ReadWriteCreate);
+        using var tx = conn.BeginTransaction();
+
+        conn.Execute("""
+            create table if not exists Person (
+                Id integer primary key autoincrement,
+                LastName text not null,
+                GivenName text not null,
+                MiddleName text not null
+            );
+
+            create table if not exists Program (
+                Id integer primary key,
+                Description text not null
+            );
+
+            create table if not exists Student (
+                PersonId integer primary key references Person(Id),
+                ProgramId integer not null references Program(Id),
+                StudentNumber text not null
+                    check (length(StudentNumber) = 10 and StudentNumber not glob '*[^0-9]*'),
+                Year integer not null check (Year between 1 and 5)
+            );
+
+            insert into Program (Id, Description) values
+                (1, 'Computer Engineering'),
+                (2, 'Electrical Engineering'),
+                (3, 'Electronics Engineering'),
+                (4, 'Mechanical Engineering'),
+                (5, 'Chemical Engineering'),
+                (6, 'Civil Engineering'),
+                (7, 'Construction Engineering Management'),
+                (8, 'Manufacturing Engineering')
+            on conflict (Id) do nothing;
+            """, transaction: tx);
+
+        tx.Commit();
+    }
+
     public static IResult AddPerson(string lastName, string givenName, string middleName)
     {
-        errorBuilder.Clear();
+        var errors = ValidationHelper.ValidateNames(lastName, givenName, middleName);
 
-        if (string.IsNullOrWhiteSpace(givenName))
-            errorBuilder.AppendLine("Given Name cannot be empty!");
-        else if (givenName.Length > 100)
-            errorBuilder.AppendLine("Given Name cannot be more than 100 characters!");
-
-        if (string.IsNullOrWhiteSpace(middleName))
-            errorBuilder.AppendLine("Middle Name cannot be empty!");
-        else if (middleName.Length > 100)
-            errorBuilder.AppendLine("Middle Name cannot be more than 100 characters!");
-
-        if (string.IsNullOrWhiteSpace(lastName))
-            errorBuilder.AppendLine("Last Name cannot be empty!");
-        else if (lastName.Length > 100)
-            errorBuilder.AppendLine("Last Name cannot be more than 100 characters!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to add a person.{Environment.NewLine}{errorBuilder}");
-
-        try
+        if (errors.Length > 0)
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_add_person", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@lastname", SqlDbType.NVarChar, 100).Value = lastName;
-            command.Parameters.Add("@firstname", SqlDbType.NVarChar, 100).Value = givenName;
-            command.Parameters.Add("@middlename", SqlDbType.NVarChar, 100).Value = middleName;
-
-            connection.Open();
-
-            if (command.ExecuteNonQuery() == 0)
-                return new ErrorResult("Failed to add Person.");
-
-            return new OkResult("Person has been added.");
+            return new ErrorResult(errors);
         }
-        catch (Exception ex)
+
+        return WithDatabase(conn =>
         {
-            return new ErrorResult(ex.Message);
-        }
+            var result = conn.Execute("""
+                insert into Person (LastName, GivenName, MiddleName)
+                values (@lastName, @givenName, @middleName);
+                """, new { lastName, givenName, middleName });
+
+            return result is 1 ? new OkResult("Person has been added.") : new ErrorResult("Failed to add Person.");
+        });
     }
 
     public static IResult EditPerson(string rawID, string lastName, string givenName, string middleName)
     {
-        errorBuilder.Clear();
-
         if (int.TryParse(rawID, out int personID) is false)
-            errorBuilder.AppendLine("Person ID is not valid!");
-
-        if (string.IsNullOrWhiteSpace(givenName))
-            errorBuilder.AppendLine("Given Name cannot be empty!");
-        else if (givenName.Length > 100)
-            errorBuilder.AppendLine("Given Name cannot be more than 100 characters!");
-
-        if (string.IsNullOrWhiteSpace(middleName))
-            errorBuilder.AppendLine("Middle Name cannot be empty!");
-        else if (middleName.Length > 100)
-            errorBuilder.AppendLine("Middle Name cannot be more than 100 characters!");
-
-        if (string.IsNullOrWhiteSpace(lastName))
-            errorBuilder.AppendLine("Last Name cannot be empty!");
-        else if (lastName.Length > 100)
-            errorBuilder.AppendLine("Last Name cannot be more than 100 characters!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to edit a person.{Environment.NewLine}{errorBuilder}");
-
-        try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_edit_person", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@id", SqlDbType.Int).Value = personID;
-            command.Parameters.Add("@lastname", SqlDbType.NVarChar, 100).Value = lastName;
-            command.Parameters.Add("@givenname", SqlDbType.NVarChar, 100).Value = givenName;
-            command.Parameters.Add("@middlename", SqlDbType.NVarChar, 100).Value = middleName;
-
-            connection.Open();
-
-            if (command.ExecuteNonQuery() == 0)
-                return new ErrorResult($"Person with ID {personID} does not exist!");
-
-            return new OkResult("Person has been updated.");
+            return new ErrorResult("Person ID is not valid!");
         }
-        catch (Exception ex)
+
+        var errors = ValidationHelper.ValidateNames(lastName, givenName, middleName);
+
+        if (errors.Length > 0)
         {
-            return new ErrorResult(ex.Message);
+            return new ErrorResult(errors);
         }
+
+        return WithDatabase(conn =>
+        {
+            var result = conn.Execute("""
+                update person
+                set LastName = @lastName, GivenName = @givenName, MiddleName = @middleName
+                where Id = @personID;
+                """, new { lastName, givenName, middleName, personID });
+
+            return result is 1 ? new OkResult("Person has been updated.") : new ErrorResult($"Person with ID {personID} does not exist!");
+        });
     }
 
     public static IResult DeletePerson(string rawID)
     {
-        errorBuilder.Clear();
-
         if (int.TryParse(rawID, out int personID) is false)
-            errorBuilder.AppendLine("ID is not valid!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to delete a person.{Environment.NewLine}{errorBuilder}");
-
-        try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_delete_person", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@id", SqlDbType.Int).Value = personID;
-
-            connection.Open();
-
-            if (command.ExecuteNonQuery() == 0)
-                return new ErrorResult($"Person with ID {personID} does not exist!");
-
-            return new OkResult("Person has been deleted.");
+            return new ErrorResult("Person ID is not valid!");
         }
-        catch (Exception ex)
+
+        return WithDatabase(conn =>
         {
-            return new ErrorResult(ex.Message);
-        }
+            try
+            {
+                var result = conn.Execute("delete from Person where Id = @personID;", new { personID });
+
+                return result is 1 ? new OkResult("Person has been deleted.") : new ErrorResult($"Person with ID {personID} does not exist!");
+            }
+            catch (SqliteException ex) when (ex.SqliteExtendedErrorCode == ForeignKeyConstraint)
+            {
+                return new ErrorResult("Remove this person from the Student registry first!");
+            }
+        });
     }
 
     public static IResult ViewPerson(string rawID)
     {
-        errorBuilder.Clear();
-
         if (int.TryParse(rawID, out int personID) is false)
-            errorBuilder.AppendLine("ID is not valid!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to view a person.{Environment.NewLine}{errorBuilder}");
-
-        try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_view_person", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@id", SqlDbType.Int).Value = personID;
-
-            connection.Open();
-
-            using var reader = command.ExecuteReader();
-
-            if (!reader.Read())
-                return new ErrorResult($"Person with ID {personID} not found!");
-
-            var person = new Person
-            {
-                ID = reader.GetInt32(reader.GetOrdinal("Person ID")),
-                LastName = reader.GetString(reader.GetOrdinal("Last Name")),
-                GivenName = reader.GetString(reader.GetOrdinal("Given Name")),
-                MiddleName = reader.GetString(reader.GetOrdinal("Middle Name"))
-            };
-
-            return new OkResult(person);
+            return new ErrorResult("Person ID is not valid!");
         }
-        catch (Exception ex)
+
+        return WithDatabase(conn =>
         {
-            return new ErrorResult(ex.Message);
-        }
+            var person = conn.QuerySingleOrDefault<Person>("""
+                select Id as ID, LastName, GivenName, MiddleName
+                from Person
+                where Id = @personID;
+                """, new { personID });
+
+            return person is null ? new ErrorResult($"Person with ID {personID} does not exist!") : new OkResult(person);
+        });
     }
-    #endregion
 
-    #region Student CRUD
     public static IResult AddStudent(string rawPersonID, int? programID, string rawYear, string rawStudentNumber)
     {
-        errorBuilder.Clear();
-
-        if (int.TryParse(rawPersonID, out int personID) is false)
-            errorBuilder.AppendLine("Person ID is not valid!");
-
-        if (programID is null)
-            errorBuilder.AppendLine("Program selected is invalid!");
-
-        if (ulong.TryParse(rawStudentNumber, out ulong studentNumber) is false)
-            errorBuilder.AppendLine("Student Number is not valid!");
-        else if (rawStudentNumber.Length != 10)
-            errorBuilder.AppendLine("Student Number should have an exact 10 characters!");
-
-        if (int.TryParse(rawYear, out int year) is false)
-            errorBuilder.AppendLine("Year is not valid!");
-        else if (year < 1 || year > 5)
-            errorBuilder.AppendLine("Year should be at values 1 to 5!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to add a student.{Environment.NewLine}{errorBuilder}");
-
-        try
-        {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_add_student", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@personid", SqlDbType.Int).Value = personID;
-            command.Parameters.Add("@studentnumber", SqlDbType.NVarChar, 10).Value = studentNumber.ToString();
-            command.Parameters.Add(@"programid", SqlDbType.Int).Value = programID;
-            command.Parameters.Add("@year", SqlDbType.Int).Value = year;
-
-            var resultParam = command.Parameters.Add("@result", SqlDbType.Int);
-            resultParam.Direction = ParameterDirection.Output;
-
-            connection.Open();
-
-            command.ExecuteNonQuery();
-
-            return (int)resultParam.Value switch
-            {
-                1 => new OkResult("Student has been added."),
-                10 => new ErrorResult($"Person with ID {personID} does not exist!"),
-                20 => new ErrorResult($"Program with ID {programID} does not exist!"),
-                30 => new ErrorResult("Person is already assigned!"),
-                _ => new ErrorResult("Failed to add Student."),
-            };
-        }
-        catch (Exception ex)
-        {
-            return new ErrorResult(ex.Message);
-        }
+        return SaveStudent(rawPersonID, programID, rawYear, rawStudentNumber, isEdit: false);
     }
 
     public static IResult EditStudent(string rawPersonID, int? programID, string rawYear, string rawStudentNumber)
     {
-        errorBuilder.Clear();
-
-        if (int.TryParse(rawPersonID, out int personID) is false)
-            errorBuilder.AppendLine("Person ID is not valid!");
-
-        if (programID is null)
-            errorBuilder.AppendLine("Program selected is invalid!");
-
-        if (ulong.TryParse(rawStudentNumber, out ulong studentNumber) is false)
-            errorBuilder.AppendLine("Student Number is not valid!");
-        else if (rawStudentNumber.Length != 10)
-            errorBuilder.AppendLine("Student Number should have an exact 10 characters!");
-
-        if (int.TryParse(rawYear, out int year) is false)
-            errorBuilder.AppendLine("Year is not valid!");
-        else if (year < 1 || year > 5)
-            errorBuilder.AppendLine("Year should be at values 1 to 5!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to add a student.{Environment.NewLine}{errorBuilder}");
-
-        try
-        {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_edit_student", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@personid", SqlDbType.Int).Value = personID;
-            command.Parameters.Add("@studentnumber", SqlDbType.NVarChar, 10).Value = studentNumber.ToString();
-            command.Parameters.Add("@programid", SqlDbType.Int).Value = programID;
-            command.Parameters.Add("@year", SqlDbType.Int).Value = year;
-
-            var resultParam = command.Parameters.Add("@result", SqlDbType.Int);
-            resultParam.Direction = ParameterDirection.Output;
-
-            connection.Open();
-
-            command.ExecuteNonQuery();
-
-            return (int)resultParam.Value switch
-            {
-                1 => new OkResult("Student has been updated."),
-                20 => new ErrorResult($"Program with ID {programID} does not exist!"),
-                _ => new ErrorResult("Failed to add Student."),
-            };
-        }
-        catch (Exception ex)
-        {
-            return new ErrorResult(ex.Message);
-        }
+        return SaveStudent(rawPersonID, programID, rawYear, rawStudentNumber, isEdit: true);
     }
 
     public static IResult DeleteStudent(string rawID)
     {
-        errorBuilder.Clear();
-
         if (int.TryParse(rawID, out int personID) is false)
-            errorBuilder.AppendLine("ID is not valid!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to delete a student.{Environment.NewLine}{errorBuilder}");
-
-        try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_delete_student", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@id", SqlDbType.Int).Value = personID;
-
-            connection.Open();
-
-            if (command.ExecuteNonQuery() == 0)
-                return new ErrorResult($"Person with ID {personID} does not exist!");
-
-            return new OkResult("Student has been deleted.");
+            return new ErrorResult("Person ID is not valid!");
         }
-        catch (Exception ex)
+
+        return WithDatabase(conn =>
         {
-            return new ErrorResult(ex.Message);
-        }
+            var result = conn.Execute("delete from Student where PersonId = @personID;", new { personID });
+
+            return result is 1 ? new OkResult("Student has been deleted.") : new ErrorResult($"No student record exists for person ID {personID}");
+        });
     }
 
     public static IResult ViewStudent(string rawID)
     {
-        errorBuilder.Clear();
-
         if (int.TryParse(rawID, out int personID) is false)
-            errorBuilder.AppendLine("ID is not valid!");
-
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to view a student.{Environment.NewLine}{errorBuilder}");
-
-        try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_view_student", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-            command.Parameters.Add("@id", SqlDbType.Int).Value = personID;
-
-            connection.Open();
-
-            using var reader = command.ExecuteReader();
-
-            if (!reader.Read())
-                return new ErrorResult($"Person with ID {personID} not found!");
-
-            var student = new Student
-            {
-                PersonID = reader.GetInt32(reader.GetOrdinal("Person ID")),
-                ProgramID = reader.GetInt32(reader.GetOrdinal("Program ID")),
-                Number = reader.GetString(reader.GetOrdinal("Student Number")),
-                Year = reader.GetInt32(reader.GetOrdinal("Year"))
-            };
-            
-            return new OkResult(student);
+            return new ErrorResult("Person ID is not valid!");
         }
-        catch (Exception ex)
+
+        return WithDatabase(conn =>
         {
-            return new ErrorResult(ex.Message);
-        }
+            var result = conn.QuerySingleOrDefault<Student>("""
+                select PersonId as PersonID, ProgramId as ProgramID, StudentNumber as Number, Year
+                from Student
+                where PersonId = @personID;
+                """, new { personID });
+
+            return result is null ? new ErrorResult($"No student record exists for person ID {personID}") : new OkResult(result);
+        });
     }
-    #endregion
-
-    #region Program CRUD
 
     public static IResult ViewAllPrograms()
     {
-        try
+        return WithDatabase(conn =>
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_view_programs", connection);
+            var result = conn.Query<Program>("select Id as ID, Description from Program order by Id;").AsList();
 
-            command.CommandType = CommandType.StoredProcedure;
-
-            connection.Open();
-
-            using var reader = command.ExecuteReader();
-
-            var list = new List<Program>();
-
-            while (reader.Read())
-                list.Add(new Program
-                {
-                    ID = reader.GetInt32(reader.GetOrdinal("Program ID")),
-                    Description = reader.GetString(reader.GetOrdinal("Program Description"))
-                });
-
-            return new OkResult(list);
-        }
-        catch (Exception ex)
-        {
-            return new ErrorResult(ex.Message);
-        }
+            return new OkResult(result);
+        });
     }
-    #endregion
 
-    #region Student Details CRUD
     public static IResult ViewStudentDetails(string? rawStudentNumber, string? rawPersonID)
     {
-        int? personID = null;
+        if (rawStudentNumber is not null && ValidationHelper.IsStudentNumber(rawStudentNumber) is false)
+        {
+            return new ErrorResult("Student number is not valid!");
+        }
 
-        errorBuilder.Clear();
-        if (rawStudentNumber is not null)
-            if (ulong.TryParse(rawStudentNumber, out _) is false)
-                errorBuilder.AppendLine("Student Number is not valid!");
-            else if (rawStudentNumber.Length != 10)
-                errorBuilder.AppendLine("Student Number should have an exact 10 characters!");
+        if (int.TryParse(rawPersonID, out int personID) is false && rawPersonID is not null)
+        {
+            return new ErrorResult("Person ID is not valid!");
+        }
 
-        if (rawPersonID is not null)
-            if (int.TryParse(rawPersonID, out int id) is false)
-                errorBuilder.AppendLine("Person ID is not valid!");
-            else
-                personID = id;
+        return WithDatabase(conn =>
+        {
+            var query = conn.Query<PersonStudentDetails>("""
+                select p.Id as PersonID, p.LastName, p.GivenName, p.MiddleName, s.StudentNumber, pr.Description as Program, s.Year
+                from Person as p
+                left join Student as s on s.PersonId = p.Id
+                left join Program as pr on pr.Id = s.ProgramId
+                where (@personID is null or p.Id = @personID) and (@studentNumber is null or s.StudentNumber = @studentNumber)
+                order by p.Id;
+                """, new { personID = rawPersonID is null ? (int?)null : personID, studentNumber = rawStudentNumber }).AsList();
 
+            return new OkResult(query);
+        });
+    }
 
-        if (errorBuilder.Length > 0)
-            return new ErrorResult($"An error occured while trying to view all student details.{Environment.NewLine}{errorBuilder}");
+    private static IResult SaveStudent(string rawPersonID, int? programID, string rawYear, string rawStudentNumber, bool isEdit)
+    {
+        var errors = ValidationHelper.ValidateStudent(rawPersonID, programID, rawYear, rawStudentNumber, out int personID, out int year);
+
+        if (errors.Length > 0)
+        {
+            return new ErrorResult(errors);
+        }
+
+        return WithDatabase(conn =>
+        {
+            var sql = isEdit ?
+            """
+            update Student
+            set ProgramId = @programID, Year = @year, StudentNumber = @studentNumber
+            where PersonId = @personID;
+            """ :
+            """
+            insert into Student (PersonId, ProgramId, Year, StudentNumber)
+            values (@personID, @programID, @year, @studentNumber)
+            on conflict (PersonId) do nothing;
+            """;
+
+            try
+            {
+                var result = conn.Execute(sql, new { personID, programID, studentNumber = rawStudentNumber, year });
+
+                return result switch
+                {
+                    1 => new OkResult(isEdit ? "Student has been updated." : "Student has been added."),
+                    _ => new ErrorResult(isEdit ? $"No student record exists for person ID {personID}." : $"Student with Person ID {personID} already has a student record.")
+                };
+            }
+            catch (SqliteException ex) when (ex.SqliteExtendedErrorCode == ForeignKeyConstraint)
+            {
+                return new ErrorResult(isEdit ? $"Program with ID {programID} does not exist!" : $"The person or program does not exist!");
+            }
+        });
+    }
+
+    private static SqliteConnection OpenConnection(SqliteOpenMode mode)
+    {
+        var settings = new SqliteConnectionStringBuilder
+        {
+            DataSource = DatabasePath,
+            Mode = mode,
+            ForeignKeys = true
+        };
+
+        var conn = new SqliteConnection(settings.ToString());
 
         try
         {
-            using var connection = new SqlConnection(connectionString);
-            using var command = new SqlCommand("sp_view_student_detailed", connection);
-
-            command.CommandType = CommandType.StoredProcedure;
-
-            if (!string.IsNullOrWhiteSpace(rawStudentNumber))
-                command.Parameters.Add("@studentnumber", SqlDbType.NVarChar, 10).Value = rawStudentNumber;
-
-            if (personID.HasValue)
-                command.Parameters.Add(@"personid", SqlDbType.Int).Value = personID;
-
-
-            connection.Open();
-
-            using var reader = command.ExecuteReader();
-
-            var list = new List<PersonStudentDetails>();
-
-            while (reader.Read())
-                list.Add(new PersonStudentDetails
-                {
-                    PersonID = reader.GetInt32(reader.GetOrdinal("Person ID")),
-                    LastName = reader.GetString(reader.GetOrdinal("Last Name")),
-                    GivenName = reader.GetString(reader.GetOrdinal("Given Name")),
-                    MiddleName = reader.GetString(reader.GetOrdinal("Middle Name")),
-                    StudentNumber = reader.IsDBNull(reader.GetOrdinal("Student Number")) ? null : reader.GetString(reader.GetOrdinal("Student Number")),
-                    Program = reader.IsDBNull(reader.GetOrdinal("Program Description")) ? null : reader.GetString(reader.GetOrdinal("Program Description")),
-                    Year = reader.IsDBNull(reader.GetOrdinal("Year")) ? null : reader.GetInt32(reader.GetOrdinal("Year"))
-                });
-                
-
-            return new OkResult(list);
+            conn.Open();
+            return conn;
         }
-        catch (Exception ex)
+        catch
         {
-            return new ErrorResult(ex.Message);
+            conn.Dispose();
+            throw;
         }
     }
-    #endregion
+
+    private static IResult WithDatabase(Func<SqliteConnection, IResult> func)
+    {
+        try
+        {
+            using var conn = OpenConnection(SqliteOpenMode.ReadWrite);
+
+            return func(conn);
+        }
+        catch (SqliteException ex)
+        {
+            return new ErrorResult($"Database error: {ex.Message}");
+        }
+    }
 }

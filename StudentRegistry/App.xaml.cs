@@ -1,3 +1,4 @@
+using StudentRegistry.Helpers;
 using System;
 using System.Collections.Generic;
 using System.Configuration;
@@ -19,19 +20,7 @@ namespace StudentRegistry
 
         protected override void OnStartup(StartupEventArgs e)
         {
-            string folderPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments), "StudentData");
-
-            if (Directory.Exists(folderPath) is false)
-                Directory.CreateDirectory(folderPath);
-
-            if (File.Exists(Path.Combine(folderPath, "person_seq.txt")) is false)
-                File.WriteAllText(Path.Combine(folderPath, "person_seq.txt"), "1");
-
-            if (File.Exists(Path.Combine(folderPath, "persons.txt")) is false)
-                File.Create(Path.Combine(folderPath, "persons.txt"));
-
-            if (File.Exists(Path.Combine(folderPath, "students.txt")) is false)
-                File.Create(Path.Combine(folderPath, "students.txt"));
+            DataAccessHelper.Initialize();
 
             base.OnStartup(e);
         }
